@@ -308,7 +308,7 @@ def analizuj(dane, teraz, dni=90, dni_hasla=365, wylaczone=False, wzorce=(), dom
     konta = [konto(r) for r in dane["Konta"]]
     komputery = [komputer(r) for r in dane["Komputery"]]
     stan = lambda o: "wyłączone" if o["wylaczone"] else "aktywne"
-    data = lambda d: d or "nigdy"
+    data = lambda d: "nigdy" if d is None else d  # 0 dni to nie "nigdy"
     widoczne = lambda o: (wylaczone or not o["wylaczone"]) and not wykluczony(o["nazwa"], wzorce)
     w_ou = [o for o in konta if not ou or o["dn"].lower().endswith(ou.lower())]
     T = {}
@@ -760,6 +760,10 @@ def selftest():
     T3 = analizuj(bez, teraz, 90, 365, False, [], "urzad.local")
     assert not any("LAPS" in w[2] for w in T3["Ryzyka komputerów"])
     assert {w[0]: w[1] for w in T3["Podsumowanie"]}["LAPS (hasła lokalnych administratorów)"] == "nie wdrożony"
+
+    # prog 0 dni: logowanie dzisiaj to 0 dni, nie "nigdy"
+    T6 = analizuj(dict(dane, Komputery=[k("PC-DZIS", 0)]), teraz, 0)
+    assert T6["Nieaktywne komputery"][0][3] == 0, T6["Nieaktywne komputery"]
 
     # wykluczenia z pliku, run + XLSX
     tmp = tempfile.mkdtemp()
