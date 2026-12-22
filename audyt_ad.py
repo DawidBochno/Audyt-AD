@@ -2,7 +2,8 @@
 """Audyt AD - przeglad Active Directory dla administratora. Tylko odczyt
 (ADSI/LDAP), nic nie zmienia w domenie.
 
-Zakladki: Podsumowanie (polityka domeny, krbtgt, LAPS, Gosc...), nieaktywne
+Zakladki: Podsumowanie (polityka domeny, PSO, Kosz AD, krbtgt, LAPS, Gosc...),
+konta zablokowane teraz, wygasajace hasla, spis i liczba komputerow, nieaktywne
 konta i komputery, konta uprzywilejowane, ryzykowne ustawienia kont
 i komputerow (flagi UAC, delegacja, SPN, system bez wsparcia, brak LAPS).
 Wynik w oknie i w pliku XLSX.
@@ -14,8 +15,10 @@ import datetime
 import fnmatch
 import os
 import re
+import socket
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -27,15 +30,22 @@ FILTR_KONT = "(&(objectCategory=person)(objectClass=user))"
 FILTR_KOMPUTEROW = "(objectCategory=computer)"
 ATR_KONT = ["sAMAccountName", "displayName", "lastLogonTimestamp", "pwdLastSet",
             "accountExpires", "whenCreated", "userAccountControl", "adminCount",
-            "servicePrincipalName", "objectSid", "distinguishedName"]
+            "servicePrincipalName", "objectSid", "distinguishedName", "lockoutTime",
+            "msDS-User-Account-Control-Computed", "msDS-UserPasswordExpiryTimeComputed"]
 ATR_KOMPUTEROW = ["name", "operatingSystem", "operatingSystemVersion", "lastLogonTimestamp",
-                  "whenCreated", "userAccountControl", "distinguishedName"]
+                  "whenCreated", "userAccountControl", "distinguishedName", "dNSHostName"]
 ATR_LAPS = ["msLAPS-PasswordExpirationTime", "ms-Mcs-AdmPwdExpirationTime"]  # nowy, stary LAPS
 ATR_DOMENY = ["maxPwdAge", "minPwdLength", "lockoutThreshold", "ms-DS-MachineAccountQuota",
               "msDS-Behavior-Version"]
+ATR_PSO = ["name", "msDS-PasswordSettingsPrecedence", "msDS-MinimumPasswordLength",
+           "msDS-MaximumPasswordAge", "msDS-LockoutThreshold", "msDS-PSOAppliesTo"]
+DNI_WYGASANIA = 14
 
 KOLUMNY = {
     "Podsumowanie": ["Kontrola", "Wynik", "Ocena"],
+    "Zablokowane konta": ["Login", "Imię i nazwisko", "Zablokowane od", "Stan", "Jednostka (OU)"],
+    "Hasła wygasają": ["Login", "Imię i nazwisko", "Hasło wygasa", "Za ile dni",
+                       "Ostatnie logowanie", "Jednostka (OU)"],
     "Nieaktywne konta": ["Login", "Imię i nazwisko", "Ostatnie logowanie", "Dni bez logowania",
                          "Utworzone", "Stan", "Jednostka (OU)"],
     "Nieaktywne komputery": ["Nazwa", "System", "Ostatnie logowanie", "Dni bez logowania",
@@ -45,11 +55,14 @@ KOLUMNY = {
     "Ryzyka kont": ["Login", "Imię i nazwisko", "Uwagi", "Hasło zmienione",
                     "Ostatnie logowanie", "Jednostka (OU)"],
     "Ryzyka komputerów": ["Nazwa", "System", "Uwagi", "Ostatnie logowanie", "Jednostka (OU)"],
+    "Komputery": ["Nazwa", "System", "Adres IP (DNS)", "Ostatnie logowanie", "Stan", "Jednostka (OU)"],
+    "Liczba komputerów": ["Podział", "Nazwa", "Wszystkie", "Włączone"],
 }
 
 UAC_WYLACZONE = 0x2
 UAC_KONTROLER = 0x2000  # SERVER_TRUST_ACCOUNT
 UAC_DELEGACJA = 0x80000  # TRUSTED_FOR_DELEGATION (nieograniczona)
+UAC_ZABLOKOWANE = 0x10  # tylko w msDS-User-Account-Control-Computed
 FLAGI_KONT = [
     (0x20, "hasło niewymagane"),
     (0x80, "hasło z odwracalnym szyfrowaniem"),
@@ -150,6 +163,10 @@ def konto(r):
         "utworzone": lokalny(r.get("whenCreated")),
         "uac": uac, "wylaczone": bool(uac & UAC_WYLACZONE),
         "admincount": bool(r.get("adminCount")), "spn": bool(r.get("servicePrincipalName")),
+        # lockoutTime > 0 zostaje po wygasnieciu blokady - decyduje atrybut wyliczany
+        "obliczone": r.get("msDS-User-Account-Control-Computed"),
+        "blokada": filetime(duza_liczba(r.get("lockoutTime"))),
+        "haslo_do": filetime(duza_liczba(r.get("msDS-UserPasswordExpiryTimeComputed"))),
         "rid": int(sid.rsplit("-", 1)[1]) if sid else None,
         "dn": r.get("distinguishedName") or "", "ou": jednostka(r.get("distinguishedName")),
     }
@@ -166,15 +183,32 @@ def komputer(r):
         "utworzone": lokalny(r.get("whenCreated")),
         "uac": uac, "wylaczone": bool(uac & UAC_WYLACZONE), "dc": bool(uac & UAC_KONTROLER),
         "laps": max(filter(None, (filetime(duza_liczba(r.get(a))) for a in ATR_LAPS)), default=None),
-        "ou": jednostka(r.get("distinguishedName")),
+        "ou": jednostka(r.get("distinguishedName")), "ip": r.get("ip") or "",
     }
+
+
+def adresy(komputery, resolver=socket.getaddrinfo):
+    """Dopisuje k["ip"] wg DNS komputera, na ktorym dziala program."""
+    def jeden(k):
+        nazwa = pierwszy(k.get("dNSHostName"))
+        if not nazwa:
+            return "brak nazwy DNS"
+        try:
+            wynik = resolver(nazwa, None, socket.AF_INET)
+        except (OSError, UnicodeError):
+            return "nie rozwiązano"
+        return ", ".join(sorted({w[4][0] for w in wynik}))
+    with ThreadPoolExecutor(32) as pula:
+        for k, ip in zip(komputery, pula.map(jeden, komputery)):
+            k["ip"] = ip
 
 # ---------------------------------------------------------------- AD ----
 
 
 def pobierz(domena, login="", haslo="", ou=""):
     """Odczyt z AD przez ADSI (ADO). Bez loginu - jako zalogowany uzytkownik
-    Windows. Zwraca surowe atrybuty: Konta, Komputery, Grupy, Domena."""
+    Windows. Zwraca surowe atrybuty: Konta, Komputery, Grupy, Domena, PSO
+    i Kosz (PSO / Kosz = None, gdy brak dostepu)."""
     import pythoncom
     import win32com.client
     pythoncom.CoInitialize()  # wywolanie z watku GUI
@@ -216,7 +250,31 @@ def pobierz(domena, login="", haslo="", ou=""):
         g["czlonkowie"] = [r["distinguishedName"] for r in q(
             korzen, "(&%s(memberOf:1.2.840.113556.1.4.1941:=%s))" % (
                 FILTR_KONT, ldap_esc(g["distinguishedName"])), ["distinguishedName"])]
+    # zwykle konto nie widzi kontenera PSO: pusty wynik to "brak dostepu", nie "brak PSO"
+    kontener = "CN=Password Settings Container,CN=System," + korzen
+    try:
+        pso = None
+        if q(kontener, "(objectClass=*)", ["name"], "base"):
+            pso = q(kontener, "(objectClass=msDS-PasswordSettings)", ATR_PSO)
+    except Exception:
+        pso = None
+    try:  # Kosz AD jest cecha lasu: kontener Partitions w konfiguracji
+        adres = "LDAP://%s/RootDSE" % domena  # RootDSE nie dziala przez ADO
+        root = (win32com.client.GetObject("LDAP:").OpenDSObject(adres, login, haslo, 1)
+                if login else win32com.client.GetObject(adres))
+        config = root.Get("configurationNamingContext")
+    except Exception:
+        config = "CN=Configuration," + korzen  # domena glowna lasu
+    try:
+        r = q("CN=Partitions," + config, "(objectClass=*)", ["name", "msDS-EnabledFeature"], "base")
+        cechy = r[0]["msDS-EnabledFeature"] or ()
+        cechy = [cechy] if isinstance(cechy, str) else cechy
+        kosz = any(c.lower().startswith("cn=recycle bin feature,") for c in cechy)
+    except Exception:
+        kosz = None
     wynik = {
+        "PSO": pso,
+        "Kosz": kosz,
         "Konta": q(korzen, FILTR_KONT, ATR_KONT),  # cala domena: admini, krbtgt; OU w analizuj()
         "Komputery": komputery,
         "Grupy": grupy,
@@ -301,10 +359,28 @@ def wczytaj_wykluczenia(plik=PLIK_WYKLUCZEN):
         return [l.strip().lower() for l in f if l.strip() and not l.lstrip().startswith("#")]
 
 
+def opis_pso(p):
+    p = dict(p)
+    cele = p.get("msDS-PSOAppliesTo") or ()
+    cele = [cele] if isinstance(cele, str) else cele
+    cele = [re.split(r"(?<!\\),", c)[0].split("=", 1)[-1].replace("\\", "") for c in cele]
+    wiek = duza_liczba(pierwszy(p.get("msDS-MaximumPasswordAge")))
+    prog = pierwszy(p.get("msDS-LockoutThreshold"))
+    czesci = [
+        "priorytet %s" % pierwszy(p.get("msDS-PasswordSettingsPrecedence")),
+        "min. %s znaków" % pierwszy(p.get("msDS-MinimumPasswordLength")),
+        "max wiek %s" % ("?" if wiek is None else
+                         "%d dni" % round(-wiek / 864e9) if -2 ** 63 < wiek < 0 else "bez limitu"),
+        "blokada " + ("?" if prog is None else "po %d próbach" % prog if prog else "brak"),
+        "dotyczy: " + (", ".join(sorted(cele)) or "nikogo"),
+    ]
+    return "; ".join(czesci)
+
+
 def analizuj(dane, teraz, dni=90, dni_hasla=365, wylaczone=False, wzorce=(), domena="", ou=""):
     """Surowe dane z AD -> {zakladka: wiersze} (kolumny jak w KOLUMNY).
-    `ou` zaweza konta w zakladkach nieaktywnych i ryzyk; Uprzywilejowani
-    i Podsumowanie zawsze dla calej domeny."""
+    `ou` zaweza konta (poza Uprzywilejowanymi); Uprzywilejowani i kontrole
+    domeny w Podsumowaniu zawsze dla calej domeny."""
     konta = [konto(r) for r in dane["Konta"]]
     komputery = [komputer(r) for r in dane["Komputery"]]
     stan = lambda o: "wyłączone" if o["wylaczone"] else "aktywne"
@@ -312,6 +388,17 @@ def analizuj(dane, teraz, dni=90, dni_hasla=365, wylaczone=False, wzorce=(), dom
     widoczne = lambda o: (wylaczone or not o["wylaczone"]) and not wykluczony(o["nazwa"], wzorce)
     w_ou = [o for o in konta if not ou or o["dn"].lower().endswith(ou.lower())]
     T = {}
+
+    # blokady i wygasajace hasla to biezace sprawy - wykluczenia ich nie ukrywaja
+    biezace = [o for o in w_ou if wylaczone or not o["wylaczone"]]
+    zabl = sorted((o for o in biezace if (o["obliczone"] or 0) & UAC_ZABLOKOWANE),
+                  key=lambda o: o["blokada"] or teraz, reverse=True)
+    T["Zablokowane konta"] = [[o["nazwa"], o["opis"], o["blokada"] or "?", stan(o), o["ou"]] for o in zabl]
+    do = teraz + datetime.timedelta(days=DNI_WYGASANIA)
+    wyg = sorted((o for o in biezace if o["haslo_do"] and teraz < o["haslo_do"] <= do
+                  and not (o["wygasa"] and o["wygasa"] < teraz)), key=lambda o: o["haslo_do"])
+    T["Hasła wygasają"] = [[o["nazwa"], o["opis"], o["haslo_do"], (o["haslo_do"] - teraz).days,
+                            data(o["ostatnie"]), o["ou"]] for o in wyg]
 
     nk = nieaktywne([o for o in w_ou if not wykluczony(o["nazwa"], wzorce)], dni, teraz, wylaczone)
     T["Nieaktywne konta"] = [[o["nazwa"], o["opis"], data(o["ostatnie"]), data(o["dni"]),
@@ -348,6 +435,16 @@ def analizuj(dane, teraz, dni=90, dni_hasla=365, wylaczone=False, wzorce=(), dom
                               for o in komputery if widoczne(o)
                               for u in [ryzyka_komputera(o, teraz, dni, laps_wdrozony)] if u]
 
+    T["Komputery"] = [[o["nazwa"], o["opis"], o["ip"], data(o["ostatnie"]), stan(o), o["ou"]]
+                      for o in sorted(komputery, key=lambda o: o["nazwa"].lower())]
+    T["Liczba komputerów"] = []
+    for podzial, klucz in (("System", "opis"), ("Jednostka (OU)", "ou")):
+        grupy = {}
+        for o in komputery:
+            grupy.setdefault(o[klucz] or "(nieznany)", []).append(o)
+        T["Liczba komputerów"] += [[podzial, n, len(g), sum(not o["wylaczone"] for o in g)]
+                                   for n, g in sorted(grupy.items(), key=lambda x: (-len(x[1]), x[0]))]
+
     # ------------------------------------------------ podsumowanie
     d = {k: pierwszy(v) for k, v in dane["Domena"].items()}
     P = [["Domena", domena, "INFO"]]
@@ -370,6 +467,29 @@ def analizuj(dane, teraz, dni=90, dni_hasla=365, wylaczone=False, wzorce=(), dom
     if maq is not None:
         P.append(["Użytkownicy mogą dodawać komputery do domeny (MachineAccountQuota)",
                   str(maq), "UWAGA" if maq else "OK"])
+    pso = dane.get("PSO")
+    if pso is None:
+        P.append(["Szczegółowe zasady haseł (PSO)", "brak dostępu (potrzebne uprawnienia do odczytu)", "INFO"])
+    elif not pso:
+        P.append(["Szczegółowe zasady haseł (PSO)", "brak", "INFO"])
+    for p in sorted(pso or [], key=lambda p: pierwszy(p.get("msDS-PasswordSettingsPrecedence")) or 0):
+        dl = pierwszy(p.get("msDS-MinimumPasswordLength"))
+        prog = pierwszy(p.get("msDS-LockoutThreshold"))
+        P.append(["PSO: %s" % pierwszy(p.get("name")), opis_pso(p),
+                  "UWAGA" if (dl is not None and dl < 12) or prog == 0 else "OK"])
+    kosz = dane.get("Kosz")
+    P.append(["Kosz usuniętych obiektów AD",
+              "brak dostępu" if kosz is None else "włączony" if kosz else "wyłączony",
+              "INFO" if kosz is None else "OK" if kosz else "UWAGA"])
+    for atrybut, opis, zakladka, ocena in [
+            ("msDS-User-Account-Control-Computed", "Konta zablokowane teraz", "Zablokowane konta", "UWAGA"),
+            ("msDS-UserPasswordExpiryTimeComputed", "Hasła wygasające w ciągu %d dni" % DNI_WYGASANIA,
+             "Hasła wygasają", "INFO")]:
+        if konta and all(r.get(atrybut) is None for r in dane["Konta"]):
+            P.append([opis, "nie udało się odczytać", "UWAGA"])
+        else:
+            n = len(T[zakladka])
+            P.append([opis, str(n), ocena if n else "OK"])
     po_rid = {o["rid"]: o for o in konta}
     if RID_KRBTGT in po_rid and po_rid[RID_KRBTGT]["haslo"]:
         wiek = (teraz - po_rid[RID_KRBTGT]["haslo"]).days
@@ -407,6 +527,7 @@ def tekst(v):
 
 def zapisz_xlsx(tabele, sciezka):
     import openpyxl
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from openpyxl.styles import Font, PatternFill
     czerwony = PatternFill("solid", fgColor="FFC7CE")
     wb = openpyxl.Workbook()
@@ -417,7 +538,10 @@ def zapisz_xlsx(tabele, sciezka):
         for c in ws[1]:
             c.font = Font(bold=True)
         for w in wiersze:
-            ws.append(w)
+            ws.append([ILLEGAL_CHARACTERS_RE.sub("", x) if isinstance(x, str) else x for x in w])
+            for c in ws[ws.max_row]:
+                if isinstance(c.value, str):
+                    c.data_type = "s"  # nazwa "=..." z AD to tekst, nie formula
             if "UWAGA" in w:
                 for c in ws[ws.max_row]:
                     c.fill = czerwony
@@ -441,11 +565,13 @@ def run(domena, out_dir, log, dni=90, dni_hasla=365, login="", haslo="", wylaczo
     wzorce = wczytaj_wykluczenia() if wzorce is None else wzorce
     log("Odczyt AD: %s%s ..." % (domena, " / " + ou if ou else ""))
     dane = (zrodlo or pobierz)(domena, login, haslo, ou)
+    log("Sprawdzanie adresow w DNS ...")
+    adresy(dane["Komputery"])
     teraz = datetime.datetime.now()
     tabele = analizuj(dane, teraz, dni, dni_hasla, wylaczone, wzorce, domena, ou)
     for nazwa, wiersze in tabele.items():
         if nazwa != "Podsumowanie":
-            log("%s: %d" % (nazwa.replace("ó", "o"), len(wiersze)))
+            log("%s: %d" % (nazwa.translate(str.maketrans("ąćęłńóśźż", "acelnoszz")), len(wiersze)))
     uwagi = sum(1 for w in tabele["Podsumowanie"] if w[2] == "UWAGA")
     log("Podsumowanie: %d kontroli z UWAGA" % uwagi)
     os.makedirs(out_dir, exist_ok=True)
@@ -562,7 +688,7 @@ def gui():
     def otworz_wykluczenia():
         if not os.path.exists(PLIK_WYKLUCZEN):
             with open(PLIK_WYKLUCZEN, "w", encoding="utf-8") as fw:
-                fw.write("# Konta i komputery pomijane w audycie (poza zakladka Uprzywilejowani).\n"
+                fw.write("# Konta i komputery pomijane w audycie (w zakladkach nieaktywnych i ryzyk).\n"
                          "# Jedna nazwa w linii, mozna uzyc * i ?, np.:\n# svc_*\n# SKANER-01\n")
         os.startfile(PLIK_WYKLUCZEN)
 
@@ -659,8 +785,11 @@ def selftest():
     # sztuczna domena
     D = "DC=urzad,DC=local"
 
-    def u(nazwa, ost, utw=900, uac=512, haslo=10, rid=1100, spn=None, ac=None, wygasa=None, opis=None):
-        return {"sAMAccountName": nazwa, "displayName": opis or nazwa.title(),
+    def u(nazwa, ost, utw=900, uac=512, haslo=10, rid=1100, spn=None, ac=None, wygasa=None, opis=None,
+          obl=0, blok=None, hdo=None):  # hdo: za ile dni wygasa haslo; None = nigdy
+        return {"msDS-User-Account-Control-Computed": obl,
+                "lockoutTime": LI(ft(d(blok))) if blok is not None else None,
+                "msDS-UserPasswordExpiryTimeComputed": LI(ft(d(-hdo)) if hdo is not None else 0x7FFFFFFFFFFFFFFF),"sAMAccountName": nazwa, "displayName": opis or nazwa.title(),
                 "lastLogonTimestamp": LI(ft(d(ost))) if ost is not None else None,
                 "pwdLastSet": LI(ft(d(haslo))) if haslo is not None else LI(0),
                 "accountExpires": LI(ft(d(wygasa))) if wygasa is not None else LI(0x7FFFFFFFFFFFFFFF),
@@ -764,6 +893,86 @@ def selftest():
     # prog 0 dni: logowanie dzisiaj to 0 dni, nie "nigdy"
     T6 = analizuj(dict(dane, Komputery=[k("PC-DZIS", 0)]), teraz, 0)
     assert T6["Nieaktywne komputery"][0][3] == 0, T6["Nieaktywne komputery"]
+
+    # zablokowane teraz i wygasajace hasla (A1)
+    sek = 1 / 86400
+    a1 = [u("zablokowany", 1, obl=0x10, blok=0.01), u("zablok_wyl", 1, uac=514, obl=0x10, blok=2),
+          u("byl_zablokowany", 1, blok=5), u("bez_czasu", 1, obl=0x800010),
+          u("h_dzis", 1, hdo=0.5), u("h_prog", 1, hdo=14), u("h_za_progiem", 1, hdo=14 + sek),
+          u("h_teraz", 1, hdo=0), u("h_wygaslo", 1, hdo=-1), u("h_nigdy", 1),
+          u("h_wylaczony", 1, uac=514, hdo=3), u("h_konto_wygaslo", 1, hdo=3, wygasa=1),
+          u("=h_svc", 1, hdo=2, opis="=Żółć \x01Gęś"),
+          dict(u("h_zmiana", 1), **{"msDS-UserPasswordExpiryTimeComputed": LI(0)}),
+          dict(u("h_brak", 1), **{"msDS-UserPasswordExpiryTimeComputed": None,
+                                   "msDS-User-Account-Control-Computed": None, "lockoutTime": None})]
+    Ta = analizuj(dict(dane, Konta=a1), teraz, wzorce=["zablokowany", "h_dzis"])
+    assert [w[0] for w in Ta["Zablokowane konta"]] == ["bez_czasu", "zablokowany"], Ta["Zablokowane konta"]
+    assert Ta["Zablokowane konta"][0][2] == "?"  # zablokowane, ale bez lockoutTime
+    assert [w[0] for w in Ta["Hasła wygasają"]] == ["h_dzis", "=h_svc", "h_prog"], Ta["Hasła wygasają"]
+    assert [w[3] for w in Ta["Hasła wygasają"]] == [0, 2, 14]
+    Pa = {w[0]: w[1:] for w in Ta["Podsumowanie"]}
+    assert Pa["Konta zablokowane teraz"] == ["2", "UWAGA"]
+    assert Pa["Hasła wygasające w ciągu 14 dni"] == ["3", "INFO"]
+    Tw = analizuj(dict(dane, Konta=a1), teraz, wylaczone=True, ou="OU=Kadry," + D)
+    assert "zablok_wyl" in [w[0] for w in Tw["Zablokowane konta"]]
+    assert "h_wylaczony" in [w[0] for w in Tw["Hasła wygasają"]]
+    assert not analizuj(dict(dane, Konta=a1), teraz, ou="OU=Inne," + D)["Hasła wygasają"]
+    Pn = {w[0]: w[1:] for w in analizuj(dict(dane, Konta=[a1[-1]]), teraz)["Podsumowanie"]}
+    assert Pn["Konta zablokowane teraz"] == ["nie udało się odczytać", "UWAGA"], Pn
+    assert Pn["Hasła wygasające w ciągu 14 dni"] == ["nie udało się odczytać", "UWAGA"]
+    P0 = {w[0]: w[1:] for w in analizuj(dict(dane, Konta=[]), teraz)["Podsumowanie"]}
+    assert P0["Konta zablokowane teraz"] == ["0", "OK"]
+
+    # PSO i Kosz (A2): brak dostepu to nie "brak"
+    def podsum(**kw):
+        return {w[0]: w[1:] for w in analizuj(dict(dane, **kw), teraz)["Podsumowanie"]}
+    PSO = "Szczegółowe zasady haseł (PSO)"
+    assert P[PSO][0].startswith("brak dostępu") and P["Kosz usuniętych obiektów AD"] == ["brak dostępu", "INFO"]
+    assert podsum(PSO=[])[PSO] == ["brak", "INFO"]
+    assert podsum(Kosz=False)["Kosz usuniętych obiektów AD"] == ["wyłączony", "UWAGA"]
+    assert podsum(Kosz=True)["Kosz usuniętych obiektów AD"] == ["włączony", "OK"]
+    pp = podsum(PSO=[
+        {"name": "Słabe", "msDS-PasswordSettingsPrecedence": 20, "msDS-MinimumPasswordLength": 8,
+         "msDS-MaximumPasswordAge": LI(-0x8000000000000000), "msDS-LockoutThreshold": 0,
+         "msDS-PSOAppliesTo": None},
+        {"name": "Admini", "msDS-PasswordSettingsPrecedence": 10, "msDS-MinimumPasswordLength": 15,
+         "msDS-MaximumPasswordAge": LI(-30 * 864000000000), "msDS-LockoutThreshold": 5,
+         "msDS-PSOAppliesTo": (r"CN=Kowalski\, Jan,OU=K," + D, "CN=Grupa=IT,CN=Users," + D)}])
+    assert pp["PSO: Admini"] == ["priorytet 10; min. 15 znaków; max wiek 30 dni; blokada po 5 próbach; "
+                                 "dotyczy: Grupa=IT, Kowalski, Jan", "OK"], pp["PSO: Admini"]
+    assert pp["PSO: Słabe"] == ["priorytet 20; min. 8 znaków; max wiek bez limitu; blokada brak; "
+                                "dotyczy: nikogo", "UWAGA"], pp["PSO: Słabe"]
+    assert list(pp).index("PSO: Admini") < list(pp).index("PSO: Słabe") and PSO not in pp
+    pusty = podsum(PSO=[dict.fromkeys(ATR_PSO)])  # atrybuty nieczytelne - bez wyjatku
+    assert "max wiek ?" in pusty["PSO: None"][0]
+
+    # DNS, spis i liczba komputerow
+    def dns(nazwa, port, rodzina):
+        if nazwa.startswith("zly"):
+            raise socket.gaierror("brak")
+        return [(0, 0, 0, "", ("10.0.0.2", 0)), (0, 0, 0, "", ("10.0.0.1", 0)),
+                (0, 0, 0, "", ("10.0.0.2", 0))]
+    ks = [{"dNSHostName": "a.urzad.local"}, {"dNSHostName": "zly.urzad.local"}, {"dNSHostName": None}, {}]
+    adresy(ks, dns)
+    assert [x["ip"] for x in ks] == ["10.0.0.1, 10.0.0.2", "nie rozwiązano", "brak nazwy DNS", "brak nazwy DNS"]
+    dlugie = [{"dNSHostName": "x" * 70 + ".local"}]
+    adresy(dlugie)  # prawdziwy resolver: za dluga etykieta to nie wyjatek
+    assert dlugie[0]["ip"] == "nie rozwiązano"
+    spis = [w[0] for w in T["Komputery"]]
+    assert spis == sorted(spis, key=str.lower) and "PC-WYL" in spis and len(spis) == 8
+    lk = {(w[0], w[1]): w[2:] for w in T["Liczba komputerów"]}
+    assert lk["System", "Windows 11 Pro"] == [4, 4] and lk["System", "Windows 7 Professional"] == [1, 0]
+    assert lk["Jednostka (OU)", "PC"] == [8, 7], lk
+    bez_sys = analizuj(dict(dane, Komputery=[k("X", 1, system=None)]), teraz)["Liczba komputerów"]
+    assert bez_sys[0] == ["System", "(nieznany)", 1, 1]
+
+    # XLSX: "=" i znaki sterujace w tekstach z AD
+    xl = os.path.join(tempfile.mkdtemp(), "a1.xlsx")
+    zapisz_xlsx(Ta, xl)
+    ws = openpyxl.load_workbook(xl)["Hasła wygasają"]
+    assert ws["A3"].value == "=h_svc" and ws["A3"].data_type == "s", ws["A3"].data_type
+    assert ws["B3"].value == "=Żółć Gęś" and ws["B3"].data_type == "s"
+    assert isinstance(ws["C3"].value, datetime.datetime) and ws["D3"].value == 2
 
     # wykluczenia z pliku, run + XLSX
     tmp = tempfile.mkdtemp()

@@ -5,11 +5,13 @@ Program dla administratora IT. Jednym kliknięciem robi przegląd domeny
 (KRI, RODO, audyt wewnętrzny, test penetracyjny):
 
 - konta i komputery, które **nie logowały się od N dni**,
+- kto ma **teraz zablokowane konto** i komu w ciągu 14 dni **wygasa hasło**,
 - kto ma **uprawnienia administratora domeny** (także przez grupy zagnieżdżone),
 - konta z **ryzykownymi ustawieniami** (hasło nie wygasa, hasło niewymagane,
   AS-REP roasting, Kerberoasting, delegacja…),
 - komputery z **systemem bez wsparcia**, **bez LAPS**, z delegacją nieograniczoną,
-- **podsumowanie domeny**: polityka haseł, blokada kont, hasło `krbtgt`,
+- **spis komputerów** z adresem IP z DNS i liczbę komputerów wg systemu i OU,
+- **podsumowanie domeny**: polityka haseł, PSO, Kosz AD, blokada kont, hasło `krbtgt`,
   konto Gość, wbudowany Administrator, MachineAccountQuota, poziom funkcjonalny.
 
 Program **tylko czyta** AD zwykłym kontem domenowym. Niczego nie wyłącza,
@@ -36,9 +38,11 @@ przeglądu kwartalnego, rozwiązywanie problemów i słownik pojęć.
 ## Spis treści
 
 - [Zakładki](#zakładki): [Podsumowanie](#podsumowanie) ·
+  [Zablokowane i wygasające](#zablokowane-konta--hasła-wygasają) ·
   [Nieaktywne](#nieaktywne-konta--nieaktywne-komputery) ·
   [Uprzywilejowani](#uprzywilejowani) · [Ryzyka kont](#ryzyka-kont) ·
-  [Ryzyka komputerów](#ryzyka-komputerów)
+  [Ryzyka komputerów](#ryzyka-komputerów) ·
+  [Komputery](#komputery--liczba-komputerów)
 - [Wyszukiwanie, sortowanie, szczegóły](#wyszukiwanie-sortowanie-szczegóły)
 - [Wykluczenia](#wykluczenia)
 - [Plik Excela](#plik-excela)
@@ -67,8 +71,29 @@ podświetlone na czerwono (w oknie i w Excelu).
 | LAPS | nie wdrożony albo nie na wszystkich komputerach | to samo hasło lokalnego administratora na wielu komputerach |
 | Liczby z pozostałych zakładek | większe niż 0 | |
 
-Polityka haseł to **domyślna polityka domeny**. Szczegółowe zasady haseł
-(PSO, „Fine-Grained Password Policy”) dla wybranych grup nie są pokazywane.
+| Szczegółowe zasady haseł (PSO) | dla każdej: długość poniżej 12 albo brak blokady | zasada dla grupy zastępuje politykę domeny, także słabszą wersją |
+| Kosz usuniętych obiektów AD | wyłączony | bez Kosza przypadkowo usunięte konto trudno odtworzyć z grupami |
+| Konta zablokowane teraz | większe niż 0 | |
+| Hasła wygasające w ciągu 14 dni | (informacja) | |
+
+Polityka haseł to **domyślna polityka domeny**. Każda PSO („Fine-Grained
+Password Policy”) ma osobny wiersz: priorytet, długość, wiek, blokada i komu
+ją przypisano. Zwykłe konto domyślnie **nie może czytać PSO**. Program pokazuje
+wtedy **„brak dostępu”**, a nie „brak”. Do odczytu potrzebne jest np. konto
+administratora domeny.
+
+### Zablokowane konta / Hasła wygasają
+
+- **Zablokowane konta**: zablokowane w chwili skanu (atrybut wyliczany przez
+  kontroler domeny). Konto, któremu blokada już minęła, nie jest pokazywane.
+  Data „Zablokowane od” pochodzi z kontrolera, który odpowiada na zapytanie.
+- **Hasła wygasają**: hasło wygaśnie w ciągu 14 dni. Termin uwzględnia PSO.
+  Nie ma tu kont z hasłem bez wygasania, z hasłem do zmiany przy logowaniu,
+  z hasłem już przeterminowanym ani kont wygasłych.
+
+Obie zakładki pomijają konta wyłączone (chyba że zaznaczysz „Pokaż też
+wyłączone”). **Nie** stosują wykluczeń, bo zablokowane konto usługi to
+problem, którego nie wolno ukryć. Pole OU je zawęża.
 
 ### Nieaktywne konta / Nieaktywne komputery
 
@@ -136,6 +161,15 @@ Włączone konta, które mają co najmniej jedną z poniższych cech:
 - Obsługiwany jest nowy **Windows LAPS** i stary **Microsoft LAPS**. Program sprawdza tylko
   datę ważności hasła. **Samych haseł nie odczytuje.**
 
+### Komputery / Liczba komputerów
+
+- **Komputery**: wszystkie konta komputerów (także wyłączone) z systemem i
+  **adresem IP z DNS**. Adres sprawdza komputer, na którym działa program.
+  „nie rozwiązano” oznacza, że jego DNS nie zna tej nazwy (np. komputer spoza
+  domeny z innym serwerem DNS). Adres z DNS może być nieaktualny.
+- **Liczba komputerów**: ile komputerów ma dany system i ile jest w każdej
+  jednostce (OU), łącznie i włączonych.
+
 ## Wyszukiwanie, sortowanie, szczegóły
 
 - **Szukaj**: filtruje wszystkie zakładki naraz (np. nazwisko, `Kadry`, `LAPS`).
@@ -154,7 +188,8 @@ SKANER-01
 praktykant?
 ```
 
-Wykluczone obiekty nie pojawiają się w zakładkach nieaktywnych i ryzyk.
+Wykluczone obiekty nie pojawiają się w zakładkach nieaktywnych i ryzyk
+(w pozostałych zakładkach są pokazywane).
 Zakładka **Uprzywilejowani** zawsze pokazuje wszystkich, bo administratorów
 nie wolno ukrywać. Liczba wykluczeń jest w Podsumowaniu. Plik nie jest
 nadpisywany przez aktualizacje.
@@ -265,6 +300,9 @@ polityka) sprawdza:
 - wszystkie flagi ryzyk,
 - daty końca wsparcia systemów,
 - LAPS (wdrożony / niewdrożony / niedziałający),
+- blokady i wygasające hasła (granice 14 dni, brak atrybutów),
+- PSO i Kosz AD (także brak dostępu), IP z DNS i liczby komputerów,
+- tekst z `=` w Excelu (nie staje się formułą),
 - kontrole Podsumowania, wykluczenia i plik Excela.
 
 Samo połączenie z AD nie jest testowane automatycznie, bo GitHub nie ma

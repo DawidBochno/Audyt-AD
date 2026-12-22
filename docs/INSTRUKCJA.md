@@ -112,6 +112,9 @@ Zacznij od zakładki **Podsumowanie**. To lista kontrolna całej domeny.
 - **OK** — kontrola przeszła.
 - **INFO** — informacja do wiadomości (np. liczba obiektów).
 
+Na co dzień (telefony „nie mogę się zalogować”) zajrzyj do
+**Zablokowane konta** i **Hasła wygasają**.
+
 Potem przejdź po zakładkach w tej kolejności (od największego ryzyka):
 
 1. **Uprzywilejowani** — czy każdą osobę na liście znasz i czy nadal
@@ -238,6 +241,9 @@ skaner
 
 | Kontrola z UWAGĄ (c.d.) | Działanie |
 |------------------|-----------|
+| Konta zablokowane teraz | ustal, skąd idą błędne hasła (zdarzenie 4740 na kontrolerze domeny), potem `Unlock-ADAccount jkowalska` |
+| Kosz AD wyłączony | `Enable-ADOptionalFeature 'Recycle Bin Feature' -Scope ForestOrConfigurationSet -Target urzad.local` — **operacji nie można cofnąć**, wymaga administratora przedsiębiorstwa |
+| PSO z krótkim hasłem lub bez blokady | *Centrum administracyjne usługi Active Directory* → *System → Password Settings Container* → popraw zasadę |
 | MachineAccountQuota > 0 | `Set-ADDomain -Identity urzad.local -Replace @{"ms-DS-MachineAccountQuota"="0"}`. Komputery dołącza wtedy do domeny tylko administrator (albo konto z delegowanym uprawnieniem w OU). |
 | Hasło krbtgt starsze niż 180 dni | zmień hasło **dwa razy, w odstępie co najmniej 10 godzin** (czas ważności biletów Kerberos). Użyj skryptu Microsoft `New-KrbtgtKeys.ps1` — sprawdza replikację przed zmianą. **Nie zmieniaj dwa razy pod rząd** — wszyscy zostaną wylogowani z usług domenowych. |
 | Konto Gość włączone | `Disable-ADAccount -Identity Gość` (nazwa zależy od języka: *Gość* / *Guest*) |
