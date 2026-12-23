@@ -91,6 +91,7 @@ WIN11 = {  # kompilacja: (Home/Pro, Enterprise/Education)
     22000: ("2023-10-10", "2024-10-08"), 22621: ("2024-10-08", "2025-10-14"),
     22631: ("2025-11-11", "2026-11-10"), 26100: ("2026-10-13", "2027-10-12"),
     26200: ("2027-10-12", "2028-10-10"),
+    26300: ("2028-10-10", "2029-10-09"),
 }
 
 # ------------------------------------------------------------- konwersje ----
@@ -563,6 +564,8 @@ def run(domena, out_dir, log, dni=90, dni_hasla=365, login="", haslo="", wylaczo
         log("UWAGA: lastLogonTimestamp jest replikowany z opoznieniem do 14 dni - "
             "wynik ponizej 14 dni jest niedokladny.")
     wzorce = wczytaj_wykluczenia() if wzorce is None else wzorce
+    # "OU=a, DC=b" przyjmuje sam AD, ale filtr kont po koncowce DN nic by wtedy nie znalazl
+    ou = re.sub(r"\s*(?<!\\)([,=])\s*", r"\1", ou.strip())
     log("Odczyt AD: %s%s ..." % (domena, " / " + ou if ou else ""))
     dane = (zrodlo or pobierz)(domena, login, haslo, ou)
     log("Sprawdzanie adresow w DNS ...")
@@ -575,7 +578,7 @@ def run(domena, out_dir, log, dni=90, dni_hasla=365, login="", haslo="", wylaczo
     uwagi = sum(1 for w in tabele["Podsumowanie"] if w[2] == "UWAGA")
     log("Podsumowanie: %d kontroli z UWAGA" % uwagi)
     os.makedirs(out_dir, exist_ok=True)
-    plik = os.path.join(out_dir, "audyt_AD_%s_%s.xlsx" % (domena, teraz.strftime("%Y-%m-%d")))
+    plik = os.path.join(out_dir, "audyt_AD_%s_%s.xlsx" % (domena, teraz.strftime("%Y-%m-%d_%H%M")))
     zapisz_xlsx(tabele, plik)
     log("Zapisano: " + plik)
     return tabele
@@ -720,7 +723,7 @@ def gui():
                 info = getattr(e, "excepinfo", None)
                 e = info[2].strip() if info and info[2] else e
                 log("BLAD: nie udalo sie odczytac AD (%s). Czy komputer widzi kontroler "
-                    "domeny, a login i haslo sa poprawne?" % (e,))
+                    "domeny, login i haslo sa poprawne, a podane OU istnieje?" % (e,))
             finally:
                 root.after(0, lambda: btn.config(state="normal"))
 
@@ -779,6 +782,7 @@ def selftest():
     assert kw("Windows 10 Enterprise LTSC", "10.0 (17763)") == datetime.date(2029, 1, 9)
     assert kw("Windows 11 Pro", "10.0 (22631)") == datetime.date(2025, 11, 11)
     assert kw("Windows 11 Enterprise", "10.0 (22631)") == datetime.date(2026, 11, 10)
+    assert kw("Windows 11 Pro", "10.0 (26300)") == datetime.date(2028, 10, 10)
     assert kw("Windows 11 Pro", "10.0 (29999)") is None and kw("", "") is None
     assert kw("Windows Server 2022 Standard", "10.0 (20348)") == datetime.date(2031, 10, 14)
 
@@ -990,7 +994,12 @@ def selftest():
     assert any("UWAGA" in x for x in lines) and any("Ryzyka komputerow:" in x for x in lines), lines
     assert "stary" not in [w[0] for w in wyn["Nieaktywne konta"]]
     plik = [f for f in os.listdir(tmp) if f.endswith(".xlsx")]
-    assert plik == ["audyt_AD_urzad.local_%s.xlsx" % teraz.strftime("%Y-%m-%d")], plik
+    assert len(plik) == 1 and re.fullmatch(r"audyt_AD_urzad\.local_\d{4}-\d\d-\d\d_\d{4}\.xlsx", plik[0]), plik
+    # spacje w OU: ten sam wynik co bez spacji
+    widziane = []
+    run("urzad.local", tempfile.mkdtemp(), lines.append, wzorce=[], ou=" OU=Kadry, DC = urzad ,DC=local ",
+        zrodlo=lambda dom, l, h, ou: (widziane.append(ou), dane)[1])
+    assert widziane == ["OU=Kadry,DC=urzad,DC=local"], widziane
     wb = openpyxl.load_workbook(os.path.join(tmp, plik[0]))
     assert wb.sheetnames == list(KOLUMNY)
     ws = wb["Nieaktywne konta"]

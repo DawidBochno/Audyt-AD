@@ -197,7 +197,7 @@ nadpisywany przez aktualizacje.
 ## Plik Excela
 
 Po każdym skanie w folderze wyjściowym powstaje
-`audyt_AD_<domena>_<data>.xlsx` z zakładkami jak w oknie: z filtrami,
+`audyt_AD_<domena>_<data>_<godzina>.xlsx` z zakładkami jak w oknie: z filtrami,
 datami jako daty Excela i wierszami z UWAGĄ na czerwono. Plik nadaje się
 jako załącznik do dokumentacji przeglądu uprawnień.
 
